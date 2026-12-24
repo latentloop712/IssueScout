@@ -1,9 +1,16 @@
 import {
   analyzeAvailability,
+  combineAvailabilityWithConversation,
   pullRequestWillCloseIssue,
   type AvailabilityResult,
   type LinkedPullRequest,
 } from "@/lib/availability";
+import {
+  preprocessConversation,
+  type AuthorAssociation,
+  type ConversationComment,
+} from "@/lib/conversation";
+import { createConversationAnalyzer } from "@/lib/huggingface";
 import type { GitHubRepository } from "@/lib/repository";
 
 const GITHUB_API_URL = "https://api.github.com";
@@ -11,6 +18,10 @@ const GITHUB_API_VERSION = "2022-11-28";
 const OPEN_ISSUE_TARGET = 30;
 const OPEN_ISSUE_PAGE_SIZE = 100;
 const MAX_OPEN_ISSUE_PAGES = 5;
+const CONVERSATION_PAGE_SIZE = 100;
+const MAX_CONVERSATION_PAGES = 3;
+const CONVERSATION_ANALYSIS_CONCURRENCY = 4;
+const conversationAnalyzer = createConversationAnalyzer();
 
 type GitHubUser = {
   login: string;
@@ -56,6 +67,14 @@ type GitHubPullRequestApiResponse = {
   html_url: string;
   state: "open" | "closed";
   body: string | null;
+};
+
+type GitHubIssueCommentApiResponse = {
+  id: number;
+  user: GitHubUser | null;
+  body: string | null;
+  created_at: string;
+  author_association: AuthorAssociation;
 };
 
 export type GitHubIssue = {
@@ -158,6 +177,79 @@ async function fetchLinkedPullRequests(
   return linkedPullRequests;
 }
 
+async function fetchIssueComments(
+  repository: GitHubRepository,
+  issueNumber: number,
+  commentCount: number,
+): Promise<ConversationComment[]> {
+  if (commentCount === 0) {
+    return [];
+  }
+
+  const owner = encodeURIComponent(repository.owner);
+  const repo = encodeURIComponent(repository.repo);
+  const lastPage = Math.ceil(commentCount / CONVERSATION_PAGE_SIZE);
+  const firstPage = Math.max(1, lastPage - MAX_CONVERSATION_PAGES + 1);
+  const comments: ConversationComment[] = [];
+
+  for (
+    let page = firstPage;
+    page <= lastPage && page < firstPage + MAX_CONVERSATION_PAGES;
+    page += 1
+  ) {
+    const pageComments = await githubRequest<GitHubIssueCommentApiResponse[]>(
+      `${GITHUB_API_URL}/repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=${CONVERSATION_PAGE_SIZE}&page=${page}`,
+    );
+
+    comments.push(
+      ...pageComments.map((comment) => ({
+        id: comment.id,
+        author: comment.user?.login ?? "unknown",
+        body: comment.body ?? "",
+        createdAt: comment.created_at,
+        authorAssociation: comment.author_association,
+      })),
+    );
+
+    if (pageComments.length < CONVERSATION_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  return comments;
+}
+
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  concurrency: number,
+  mapper: (value: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+
+      if (index >= values.length) {
+        return;
+      }
+
+      results[index] = await mapper(values[index]);
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(concurrency, values.length) },
+      () => worker(),
+    ),
+  );
+
+  return results;
+}
+
 export async function fetchOpenIssues(
   repository: GitHubRepository,
 ): Promise<GitHubIssue[]> {
@@ -185,9 +277,10 @@ export async function fetchOpenIssues(
     }
   }
 
-  const analyzedIssues: GitHubIssue[] = [];
-
-  for (const issue of openIssues) {
+  return mapWithConcurrency(
+    openIssues,
+    CONVERSATION_ANALYSIS_CONCURRENCY,
+    async (issue): Promise<GitHubIssue> => {
     const baseIssue = {
       number: issue.number,
       title: issue.title,
@@ -203,14 +296,42 @@ export async function fetchOpenIssues(
       baseIssue.assignees.length > 0
         ? []
         : await fetchLinkedPullRequests(repository, issue.number);
-    const availability = analyzeAvailability({
+    const deterministicAvailability = analyzeAvailability({
       assignees: baseIssue.assignees,
       linkedPullRequests,
       linkedPullRequestsChecked: true,
     });
 
-    analyzedIssues.push({ ...baseIssue, availability });
-  }
+    if (deterministicAvailability.status === "taken") {
+      return {
+        ...baseIssue,
+        availability: deterministicAvailability,
+      };
+    }
 
-  return analyzedIssues;
+    const comments = await fetchIssueComments(
+      repository,
+      issue.number,
+      issue.comments,
+    );
+
+    if (comments.length === 0) {
+      return {
+        ...baseIssue,
+        availability: deterministicAvailability,
+      };
+    }
+
+    const conversation = await conversationAnalyzer.analyze({
+      issueAuthor: baseIssue.author,
+      comments: preprocessConversation(comments),
+    });
+    const availability = combineAvailabilityWithConversation(
+      deterministicAvailability,
+      conversation,
+    );
+
+    return { ...baseIssue, availability };
+    },
+  );
 }

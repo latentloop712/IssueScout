@@ -1,3 +1,5 @@
+import type { ConversationAnalysis } from "./conversation";
+
 export type AvailabilityStatus =
   | "available"
   | "taken"
@@ -102,5 +104,42 @@ export function analyzeAvailability(
     status: "available",
     reasons: ["No assignee or active closing PR detected."],
     linkedPullRequests,
+  };
+}
+
+export function combineAvailabilityWithConversation(
+  deterministic: AvailabilityResult,
+  conversation: ConversationAnalysis,
+): AvailabilityResult {
+  if (deterministic.status === "taken") {
+    return deterministic;
+  }
+
+  if (
+    conversation.ownership === "claimed" &&
+    conversation.confidence >= 0.8
+  ) {
+    return {
+      status: "taken",
+      reasons: conversation.reasons,
+      linkedPullRequests: deterministic.linkedPullRequests,
+    };
+  }
+
+  if (
+    conversation.ownership === "likely_claimed" ||
+    conversation.ownership === "uncertain" ||
+    (conversation.ownership === "claimed" && conversation.confidence < 0.8)
+  ) {
+    return {
+      status: "check",
+      reasons: conversation.reasons,
+      linkedPullRequests: deterministic.linkedPullRequests,
+    };
+  }
+
+  return {
+    ...deterministic,
+    reasons: [...deterministic.reasons, ...conversation.reasons],
   };
 }
