@@ -2,6 +2,7 @@
 
 import { FormEvent, useState } from "react";
 
+import type { AvailabilityStatus } from "@/lib/availability";
 import type { GitHubIssue, GitHubIssuesResponse } from "@/lib/github";
 import { parseGitHubRepository } from "@/lib/repository";
 
@@ -11,6 +12,37 @@ const statusLabels = [
   { label: "Check", color: "bg-amber-400" },
   { label: "Possibly Abandoned", color: "bg-orange-400" },
 ];
+const ISSUES_PER_PAGE = 10;
+
+const availabilityPresentation: Record<
+  AvailabilityStatus,
+  { emoji: string; label: string; textColor: string; background: string }
+> = {
+  available: {
+    emoji: "🟢",
+    label: "Available",
+    textColor: "text-emerald-800",
+    background: "bg-emerald-50",
+  },
+  taken: {
+    emoji: "🔴",
+    label: "Taken",
+    textColor: "text-red-800",
+    background: "bg-red-50",
+  },
+  check: {
+    emoji: "🟡",
+    label: "Check",
+    textColor: "text-amber-800",
+    background: "bg-amber-50",
+  },
+  possibly_abandoned: {
+    emoji: "🟠",
+    label: "Possibly Abandoned",
+    textColor: "text-orange-800",
+    background: "bg-orange-50",
+  },
+};
 
 type ViewState =
   | "idle"
@@ -44,6 +76,43 @@ function getErrorMessage(viewState: ViewState) {
   }
 }
 
+function IssueAvailability({ issue }: { issue: GitHubIssue }) {
+  const presentation = availabilityPresentation[issue.availability.status];
+
+  return (
+    <div
+      className={`mt-4 rounded-lg px-4 py-3 ${presentation.background} ${presentation.textColor}`}
+    >
+      <p className="font-semibold">
+        {presentation.emoji} {presentation.label}
+      </p>
+      <ul className="mt-1 space-y-1 text-sm">
+        {issue.availability.reasons.map((reason) => (
+          <li key={reason}>{reason}</li>
+        ))}
+      </ul>
+      {issue.availability.linkedPullRequests.length > 0 && (
+        <div className="mt-2 text-sm">
+          <span className="font-medium">Linked pull requests: </span>
+          {issue.availability.linkedPullRequests.map((pullRequest, index) => (
+            <span key={pullRequest.url}>
+              {index > 0 && ", "}
+              <a
+                href={pullRequest.url}
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium underline hover:no-underline focus:outline-none focus:ring-2 focus:ring-current"
+              >
+                PR #{pullRequest.number}
+              </a>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function IssueCard({ issue }: { issue: GitHubIssue }) {
   return (
     <article className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm">
@@ -70,6 +139,8 @@ function IssueCard({ issue }: { issue: GitHubIssue }) {
           View on GitHub
         </a>
       </div>
+
+      <IssueAvailability issue={issue} />
 
       <div className="mt-4 flex flex-wrap gap-2">
         {issue.labels.length > 0 ? (
@@ -117,6 +188,7 @@ export default function Home() {
   const [validationError, setValidationError] = useState("");
   const [viewState, setViewState] = useState<ViewState>("idle");
   const [issues, setIssues] = useState<GitHubIssue[]>([]);
+  const [issuePage, setIssuePage] = useState(1);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -126,12 +198,14 @@ export default function Home() {
       setValidationError("Enter a valid GitHub repository, such as owner/repository.");
       setViewState("idle");
       setIssues([]);
+      setIssuePage(1);
       return;
     }
 
     setValidationError("");
     setViewState("loading");
     setIssues([]);
+    setIssuePage(1);
 
     try {
       const response = await fetch("/api/github/issues", {
@@ -155,6 +229,7 @@ export default function Home() {
 
       const fetchedIssues = "issues" in data ? data.issues : [];
       setIssues(fetchedIssues);
+      setIssuePage(1);
       setViewState(fetchedIssues.length === 0 ? "empty" : "success");
     } catch {
       setViewState("github_error");
@@ -166,9 +241,17 @@ export default function Home() {
     setValidationError("");
     setViewState("idle");
     setIssues([]);
+    setIssuePage(1);
   }
 
   const apiErrorMessage = getErrorMessage(viewState);
+  const issuePageCount = Math.ceil(issues.length / ISSUES_PER_PAGE);
+  const visibleIssues = issues.slice(
+    (issuePage - 1) * ISSUES_PER_PAGE,
+    issuePage * ISSUES_PER_PAGE,
+  );
+  const firstVisibleIssue = (issuePage - 1) * ISSUES_PER_PAGE + 1;
+  const lastVisibleIssue = Math.min(issuePage * ISSUES_PER_PAGE, issues.length);
 
   return (
     <main className="flex min-h-screen items-start justify-center bg-zinc-50 px-4 py-12 text-zinc-900 sm:px-6">
@@ -240,13 +323,57 @@ export default function Home() {
               <h2 id="issues-heading" className="text-xl font-semibold">
                 Open issues
               </h2>
-              <p className="text-sm text-zinc-500">{issues.length} shown</p>
+              <p className="text-sm text-zinc-500">
+                Showing {firstVisibleIssue}–{lastVisibleIssue} of {issues.length}
+              </p>
             </div>
             <div className="space-y-4">
-              {issues.map((issue) => (
+              {visibleIssues.map((issue) => (
                 <IssueCard key={issue.number} issue={issue} />
               ))}
             </div>
+            {issuePageCount > 1 && (
+              <nav
+                aria-label="Issue pages"
+                className="mt-6 flex flex-wrap items-center justify-center gap-2"
+              >
+                <button
+                  type="button"
+                  onClick={() => setIssuePage((page) => Math.max(page - 1, 1))}
+                  disabled={issuePage === 1}
+                  className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                {Array.from({ length: issuePageCount }, (_, index) => index + 1).map(
+                  (page) => (
+                    <button
+                      key={page}
+                      type="button"
+                      onClick={() => setIssuePage(page)}
+                      aria-current={issuePage === page ? "page" : undefined}
+                      className={`h-9 min-w-9 rounded-lg px-3 text-sm font-medium transition ${
+                        issuePage === page
+                          ? "bg-zinc-900 text-white"
+                          : "border border-zinc-300 text-zinc-700 hover:bg-zinc-100"
+                      }`}
+                    >
+                      {page}
+                    </button>
+                  ),
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setIssuePage((page) => Math.min(page + 1, issuePageCount))
+                  }
+                  disabled={issuePage === issuePageCount}
+                  className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </nav>
+            )}
           </section>
         )}
 

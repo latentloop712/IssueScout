@@ -1,7 +1,16 @@
+import {
+  analyzeAvailability,
+  pullRequestWillCloseIssue,
+  type AvailabilityResult,
+  type LinkedPullRequest,
+} from "@/lib/availability";
 import type { GitHubRepository } from "@/lib/repository";
 
 const GITHUB_API_URL = "https://api.github.com";
 const GITHUB_API_VERSION = "2022-11-28";
+const OPEN_ISSUE_TARGET = 30;
+const OPEN_ISSUE_PAGE_SIZE = 100;
+const MAX_OPEN_ISSUE_PAGES = 5;
 
 type GitHubUser = {
   login: string;
@@ -26,6 +35,29 @@ type GitHubIssueApiResponse = {
   };
 };
 
+type GitHubTimelineEvent = {
+  event?: string;
+  source?: {
+    issue?: {
+      number: number;
+      title: string;
+      html_url: string;
+      state: "open" | "closed";
+      pull_request?: {
+        url: string;
+      };
+    };
+  };
+};
+
+type GitHubPullRequestApiResponse = {
+  number: number;
+  title: string;
+  html_url: string;
+  state: "open" | "closed";
+  body: string | null;
+};
+
 export type GitHubIssue = {
   number: number;
   title: string;
@@ -36,6 +68,7 @@ export type GitHubIssue = {
   comments: number;
   createdAt: string;
   updatedAt: string;
+  availability: AvailabilityResult;
 };
 
 export type GitHubIssuesResponse = {
@@ -56,23 +89,18 @@ export class GitHubApiError extends Error {
   }
 }
 
-export async function fetchOpenIssues(
-  repository: GitHubRepository,
-): Promise<GitHubIssue[]> {
-  const owner = encodeURIComponent(repository.owner);
-  const repo = encodeURIComponent(repository.repo);
-  const response = await fetch(
-    `${GITHUB_API_URL}/repos/${owner}/${repo}/issues?state=open&per_page=30`,
-    {
-      headers: {
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": GITHUB_API_VERSION,
-        ...(process.env.GITHUB_TOKEN
-          ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
-          : {}),
-      },
-    },
-  );
+function getGitHubHeaders(): HeadersInit {
+  return {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    ...(process.env.GITHUB_TOKEN
+      ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
+      : {}),
+  };
+}
+
+async function githubRequest<T>(url: string): Promise<T> {
+  const response = await fetch(url, { headers: getGitHubHeaders() });
 
   if (!response.ok) {
     if (response.status === 404) {
@@ -86,11 +114,81 @@ export async function fetchOpenIssues(
     throw new GitHubApiError("github_error", response.status);
   }
 
-  const issues = (await response.json()) as GitHubIssueApiResponse[];
+  return (await response.json()) as T;
+}
 
-  return issues
-    .filter((issue) => !issue.pull_request)
-    .map((issue) => ({
+async function fetchLinkedPullRequests(
+  repository: GitHubRepository,
+  issueNumber: number,
+): Promise<LinkedPullRequest[]> {
+  const owner = encodeURIComponent(repository.owner);
+  const repo = encodeURIComponent(repository.repo);
+  const timeline = await githubRequest<GitHubTimelineEvent[]>(
+    `${GITHUB_API_URL}/repos/${owner}/${repo}/issues/${issueNumber}/timeline?per_page=100`,
+  );
+  const linkedPullRequestUrls = new Set<string>();
+  const linkedPullRequests: LinkedPullRequest[] = [];
+
+  for (const event of timeline) {
+    const sourceIssue = event.source?.issue;
+    const pullRequestUrl = sourceIssue?.pull_request?.url;
+
+    if (event.event !== "cross-referenced" || !sourceIssue || !pullRequestUrl) {
+      continue;
+    }
+
+    if (linkedPullRequestUrls.has(pullRequestUrl)) {
+      continue;
+    }
+
+    linkedPullRequestUrls.add(pullRequestUrl);
+    const pullRequest = await githubRequest<GitHubPullRequestApiResponse>(
+      pullRequestUrl,
+    );
+
+    linkedPullRequests.push({
+      number: pullRequest.number,
+      title: pullRequest.title,
+      url: pullRequest.html_url,
+      state: pullRequest.state,
+      isClosing: pullRequestWillCloseIssue(pullRequest.body, issueNumber),
+    });
+  }
+
+  return linkedPullRequests;
+}
+
+export async function fetchOpenIssues(
+  repository: GitHubRepository,
+): Promise<GitHubIssue[]> {
+  const owner = encodeURIComponent(repository.owner);
+  const repo = encodeURIComponent(repository.repo);
+  const openIssues: GitHubIssueApiResponse[] = [];
+
+  for (
+    let page = 1;
+    page <= MAX_OPEN_ISSUE_PAGES && openIssues.length < OPEN_ISSUE_TARGET;
+    page += 1
+  ) {
+    const pageIssues = await githubRequest<GitHubIssueApiResponse[]>(
+      `${GITHUB_API_URL}/repos/${owner}/${repo}/issues?state=open&per_page=${OPEN_ISSUE_PAGE_SIZE}&page=${page}`,
+    );
+
+    openIssues.push(
+      ...pageIssues
+        .filter((issue) => !issue.pull_request)
+        .slice(0, OPEN_ISSUE_TARGET - openIssues.length),
+    );
+
+    if (pageIssues.length < OPEN_ISSUE_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  const analyzedIssues: GitHubIssue[] = [];
+
+  for (const issue of openIssues) {
+    const baseIssue = {
       number: issue.number,
       title: issue.title,
       url: issue.html_url,
@@ -100,5 +198,19 @@ export async function fetchOpenIssues(
       comments: issue.comments,
       createdAt: issue.created_at,
       updatedAt: issue.updated_at,
-    }));
+    };
+    const linkedPullRequests =
+      baseIssue.assignees.length > 0
+        ? []
+        : await fetchLinkedPullRequests(repository, issue.number);
+    const availability = analyzeAvailability({
+      assignees: baseIssue.assignees,
+      linkedPullRequests,
+      linkedPullRequestsChecked: true,
+    });
+
+    analyzedIssues.push({ ...baseIssue, availability });
+  }
+
+  return analyzedIssues;
 }
