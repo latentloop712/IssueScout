@@ -12,6 +12,11 @@ import {
 } from "@/lib/conversation";
 import { createConversationAnalyzer } from "@/lib/huggingface";
 import type { GitHubRepository } from "@/lib/repository";
+import {
+  analyzeStaleness,
+  combineAvailabilityWithStaleness,
+  STALE_ISSUE_DAYS,
+} from "@/lib/stale";
 
 const GITHUB_API_URL = "https://api.github.com";
 const GITHUB_API_VERSION = "2022-11-28";
@@ -48,6 +53,8 @@ type GitHubIssueApiResponse = {
 
 type GitHubTimelineEvent = {
   event?: string;
+  created_at?: string;
+  assignee?: GitHubUser | null;
   source?: {
     issue?: {
       number: number;
@@ -136,15 +143,21 @@ async function githubRequest<T>(url: string): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function fetchLinkedPullRequests(
+async function fetchIssueTimeline(
   repository: GitHubRepository,
   issueNumber: number,
-): Promise<LinkedPullRequest[]> {
+): Promise<GitHubTimelineEvent[]> {
   const owner = encodeURIComponent(repository.owner);
   const repo = encodeURIComponent(repository.repo);
-  const timeline = await githubRequest<GitHubTimelineEvent[]>(
+  return githubRequest<GitHubTimelineEvent[]>(
     `${GITHUB_API_URL}/repos/${owner}/${repo}/issues/${issueNumber}/timeline?per_page=100`,
   );
+}
+
+async function fetchLinkedPullRequests(
+  issueNumber: number,
+  timeline: readonly GitHubTimelineEvent[],
+): Promise<LinkedPullRequest[]> {
   const linkedPullRequestUrls = new Set<string>();
   const linkedPullRequests: LinkedPullRequest[] = [];
 
@@ -175,6 +188,83 @@ async function fetchLinkedPullRequests(
   }
 
   return linkedPullRequests;
+}
+
+function findAssignmentDate(
+  timeline: readonly GitHubTimelineEvent[],
+  assignees: readonly string[],
+): string | null {
+  const assignmentDates = timeline
+    .filter(
+      (event) =>
+        event.event === "assigned" &&
+        event.assignee?.login !== undefined &&
+        assignees.includes(event.assignee.login) &&
+        event.created_at !== undefined,
+    )
+    .map((event) => event.created_at as string)
+    .sort();
+
+  return assignmentDates.at(-1) ?? null;
+}
+
+const meaningfulTimelineEvents = new Set([
+  "committed",
+  "cross-referenced",
+  "referenced",
+  "reviewed",
+  "review_requested",
+  "ready_for_review",
+  "converted_to_draft",
+  "base_ref_changed",
+]);
+
+function latestTimelineActivity(
+  timeline: readonly GitHubTimelineEvent[],
+  assignedAt: string | null,
+): string | null {
+  if (!assignedAt) {
+    return null;
+  }
+
+  const assignedTimestamp = Date.parse(assignedAt);
+  const activityDates = timeline
+    .filter(
+      (event) =>
+        event.created_at !== undefined &&
+        meaningfulTimelineEvents.has(event.event ?? "") &&
+        Date.parse(event.created_at) >= assignedTimestamp,
+    )
+    .map((event) => event.created_at as string)
+    .sort();
+
+  return activityDates.at(-1) ?? null;
+}
+
+function latestCommentActivity(
+  comments: readonly ConversationComment[],
+  assignedAt: string | null,
+  assignees: readonly string[],
+): { lastAssigneeActivityAt: string | null; lastActivityAt: string | null } {
+  if (!assignedAt) {
+    return { lastAssigneeActivityAt: null, lastActivityAt: null };
+  }
+
+  const assignedTimestamp = Date.parse(assignedAt);
+  const recentComments = comments.filter(
+    (comment) => Date.parse(comment.createdAt) >= assignedTimestamp,
+  );
+  const dates = recentComments.map((comment) => comment.createdAt).sort();
+
+  return {
+    lastAssigneeActivityAt:
+      recentComments
+        .filter((comment) => assignees.includes(comment.author))
+        .map((comment) => comment.createdAt)
+        .sort()
+        .at(-1) ?? null,
+    lastActivityAt: dates.at(-1) ?? null,
+  };
 }
 
 async function fetchIssueComments(
@@ -281,57 +371,96 @@ export async function fetchOpenIssues(
     openIssues,
     CONVERSATION_ANALYSIS_CONCURRENCY,
     async (issue): Promise<GitHubIssue> => {
-    const baseIssue = {
-      number: issue.number,
-      title: issue.title,
-      url: issue.html_url,
-      labels: issue.labels.map((label) => label.name),
-      author: issue.user?.login ?? null,
-      assignees: issue.assignees.map((assignee) => assignee.login),
-      comments: issue.comments,
-      createdAt: issue.created_at,
-      updatedAt: issue.updated_at,
-    };
-    const linkedPullRequests =
-      baseIssue.assignees.length > 0
-        ? []
-        : await fetchLinkedPullRequests(repository, issue.number);
-    const deterministicAvailability = analyzeAvailability({
-      assignees: baseIssue.assignees,
-      linkedPullRequests,
-      linkedPullRequestsChecked: true,
-    });
-
-    if (deterministicAvailability.status === "taken") {
-      return {
-        ...baseIssue,
-        availability: deterministicAvailability,
+      const baseIssue = {
+        number: issue.number,
+        title: issue.title,
+        url: issue.html_url,
+        labels: issue.labels.map((label) => label.name),
+        author: issue.user?.login ?? null,
+        assignees: issue.assignees.map((assignee) => assignee.login),
+        comments: issue.comments,
+        createdAt: issue.created_at,
+        updatedAt: issue.updated_at,
       };
-    }
+      const timeline = await fetchIssueTimeline(repository, issue.number);
+      const linkedPullRequests = await fetchLinkedPullRequests(
+        issue.number,
+        timeline,
+      );
+      const deterministicAvailability = analyzeAvailability({
+        assignees: baseIssue.assignees,
+        linkedPullRequests,
+        linkedPullRequestsChecked: true,
+      });
+      const assignedAt = findAssignmentDate(timeline, baseIssue.assignees);
+      const now = new Date();
+      const staleCutoff =
+        now.getTime() - STALE_ISSUE_DAYS * 24 * 60 * 60 * 1000;
+      const needsStaleComments =
+        baseIssue.assignees.length > 0 &&
+        assignedAt !== null &&
+        Date.parse(assignedAt) <= staleCutoff;
+      const needsConversationComments =
+        baseIssue.assignees.length === 0 &&
+        deterministicAvailability.status !== "taken";
+      const comments =
+        needsStaleComments || needsConversationComments
+          ? await fetchIssueComments(repository, issue.number, issue.comments)
+          : [];
+      const commentActivity = latestCommentActivity(
+        comments,
+        assignedAt,
+        baseIssue.assignees,
+      );
+      const timelineActivity = latestTimelineActivity(timeline, assignedAt);
+      const meaningfulActivityDates = [
+        commentActivity.lastActivityAt,
+        timelineActivity,
+      ]
+        .filter((date): date is string => date !== null)
+        .sort();
+      const staleness = analyzeStaleness({
+        assignees: baseIssue.assignees,
+        assignedAt,
+        lastAssigneeActivityAt: commentActivity.lastAssigneeActivityAt,
+        lastMeaningfulActivityAt: meaningfulActivityDates.at(-1) ?? null,
+        hasActivePullRequest: linkedPullRequests.some(
+          (pullRequest) => pullRequest.state === "open",
+        ),
+        now,
+      });
+      const availabilityAfterStaleness = combineAvailabilityWithStaleness(
+        deterministicAvailability,
+        staleness,
+      );
 
-    const comments = await fetchIssueComments(
-      repository,
-      issue.number,
-      issue.comments,
-    );
+      if (
+        availabilityAfterStaleness.status === "possibly_abandoned" ||
+        deterministicAvailability.status === "taken"
+      ) {
+        return {
+          ...baseIssue,
+          availability: availabilityAfterStaleness,
+        };
+      }
 
-    if (comments.length === 0) {
-      return {
-        ...baseIssue,
-        availability: deterministicAvailability,
-      };
-    }
+      if (comments.length === 0) {
+        return {
+          ...baseIssue,
+          availability: availabilityAfterStaleness,
+        };
+      }
 
-    const conversation = await conversationAnalyzer.analyze({
-      issueAuthor: baseIssue.author,
-      comments: preprocessConversation(comments),
-    });
-    const availability = combineAvailabilityWithConversation(
-      deterministicAvailability,
-      conversation,
-    );
+      const conversation = await conversationAnalyzer.analyze({
+        issueAuthor: baseIssue.author,
+        comments: preprocessConversation(comments),
+      });
+      const availability = combineAvailabilityWithConversation(
+        availabilityAfterStaleness,
+        conversation,
+      );
 
-    return { ...baseIssue, availability };
+      return { ...baseIssue, availability };
     },
   );
 }
